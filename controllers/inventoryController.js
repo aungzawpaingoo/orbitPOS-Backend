@@ -238,24 +238,28 @@ const getMetrics = async (organizationId, branchId) => {
         return cached.metrics;
     }
 
-    const [rows] = branchId
-        ? await pool.query(`
-                SELECT
-                    COUNT(*) as totalProducts,
-                    IFNULL(SUM(stock), 0) as totalStock,
-                    IFNULL(SUM(stock * unit_price), 0) as totalValue
-                FROM branch_inventory FORCE INDEX (idx_bi_value)
-                WHERE organization_id = ? AND branch_id = ?
-            `, [organizationId, branchId])
-        : await pool.query(`
-                SELECT
-                    COUNT(DISTINCT p.sku) as totalProducts,
-                    IFNULL(SUM(bi.stock), 0) as totalStock,
-                    IFNULL(SUM(bi.stock * p.price), 0) as totalValue
-                FROM branch_inventory bi
-                JOIN products p ON bi.product_id = p.id
-                WHERE bi.organization_id = ?
-            `, [organizationId]);
+    let rows;
+    if (branchId) {
+        [rows] = await pool.query(`
+            SELECT
+                COUNT(*) AS totalProducts,
+                IFNULL(SUM(bi.stock), 0) AS totalStock,
+                IFNULL(SUM(bi.stock * IFNULL(bi.unit_price, p.price)), 0) AS totalValue
+            FROM branch_inventory bi
+            JOIN products p ON bi.product_id = p.id AND bi.organization_id = p.organization_id
+            WHERE bi.organization_id = ? AND bi.branch_id = ?
+        `, [organizationId, branchId]);
+    } else {
+        [rows] = await pool.query(`
+            SELECT
+                COUNT(DISTINCT p.sku) AS totalProducts,
+                IFNULL(SUM(bi.stock), 0) AS totalStock,
+                IFNULL(SUM(bi.stock * p.price), 0) AS totalValue
+            FROM branch_inventory bi
+            JOIN products p ON bi.product_id = p.id
+            WHERE bi.organization_id = ?
+        `, [organizationId]);
+    }
 
     const row = rows[0] || {};
     const metrics = {
