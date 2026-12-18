@@ -1,0 +1,18 @@
+{
+  "_comment": [
+    "Migrations recorded in schema_migrations before this runner existed.",
+    "Their .sql files were never committed and are unrecoverable.",
+    "They are listed here so `db:status` reports them as known history instead of",
+    "warning about missing files on every run.",
+    "",
+    "Do not delete entries. A database built from scratch is restored from",
+    "db/baseline/local_schema_<date>.sql and then brought forward with db:migrate,",
+    "so these files are never needed for a fresh install."
+  ],
+  "names": [
+    "001_platform_console.sql",
+    "002_status_columns.sql",
+    "003_unit_conversion.sql",
+    "004_order_item_units.sql"
+  ]
+}

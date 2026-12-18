@@ -442,7 +442,7 @@ const posController = {
       await connection.beginTransaction();
 
       const [products] = await connection.query(
-        `SELECT p.id, p.name, p.price, bi.stock 
+              `SELECT p.id, p.name, p.price, p.has_unit_conversion, bi.stock 
          FROM products p
          JOIN branch_inventory bi ON p.id = bi.product_id
          WHERE p.id IN (?) AND bi.branch_id = ? AND bi.organization_id = ?`,
@@ -454,12 +454,86 @@ const posController = {
         return res.status(404).json({ status: 'error', message: 'Selected products not found in inventory.' });
       }
 
-      // 1. Stock Validation Loop (Updated to support both raw counts and object cart schemas)
+            // Unit lookup is one batched query; products without conversion never touch this map.
+            const conversionIds = products
+              .filter(product => Number(product.has_unit_conversion) === 1)
+              .map(product => product.id);
+
+            const unitsByProduct = new Map();
+            if (conversionIds.length > 0) {
+              const [unitRows] = await connection.query(
+                `SELECT product_id, unit_name, conversion_factor, price
+                 FROM product_units
+                 WHERE organization_id = ? AND product_id IN (?)`,
+                [organizationId, conversionIds]
+              );
+              for (const row of unitRows) {
+                unitsByProduct.set(`${row.product_id}:${row.unit_name}`, row);
+              }
+            }
+
+            // Resolves the selected unit into { multiplier, unitPrice, unitName } for one cart line.
+            // Falls back to multiplier 1 / base price so has_unit_conversion = 0 behaves exactly as before.
+            const resolveLine = (product, cartItem) => {
+              const unitName = typeof cartItem === 'object' && cartItem !== null && cartItem.unit_name
+                ? String(cartItem.unit_name)
+                : null;
+
+              const basePrice = Number(product.price) || 0;
+              const fallback = { multiplier: 1, unitPrice: basePrice, unitName: null };
+
+              if (Number(product.has_unit_conversion) !== 1 || !unitName) return fallback;
+
+              const unit = unitsByProduct.get(`${product.id}:${unitName}`);
+              if (!unit) return fallback;
+
+              const multiplier = Number(unit.conversion_factor) || 1;
+              const unitPrice = unit.price === null || unit.price === undefined
+                ? basePrice * multiplier
+                : Number(unit.price);
+
+              return { multiplier, unitPrice, unitName };
+            };
+
+            // A cart entry may be a single line or an array of lines (same product sold in two units),
+            // so everything downstream works on a flat list of resolved lines.
+            const lines = [];
       for (const product of products) {
         const cartItem = cart[product.id.toString()] || cart[product.id];
-        const requestedQty = typeof cartItem === 'object' && cartItem !== null ? cartItem.quantity : cartItem;
+              const entries = Array.isArray(cartItem) ? cartItem : [cartItem];
 
-        if (product.stock < requestedQty) {
+              for (const entry of entries) {
+                if (entry === undefined || entry === null) continue;
+                const resolved = resolveLine(product, entry);
+                const quantity = typeof entry === 'object' ? Number(entry.quantity) : Number(entry);
+                if (!Number.isFinite(quantity) || quantity <= 0) continue;
+
+                lines.push({
+                  product,
+                  quantity,
+                  unitName: resolved.unitName,
+                  multiplier: resolved.multiplier,
+                  baseQuantity: quantity * resolved.multiplier,
+                  // The resolved unit price is the default; a frontend override still wins.
+                  priceAtSale: typeof entry === 'object' && entry.discountedPrice !== undefined
+                    ? entry.discountedPrice
+                    : resolved.unitPrice
+                });
+              }
+            }
+
+            // 1. Stock Validation (checks base units so a 12-pack reservation asks for 12 stock)
+            const requestedByProduct = new Map();
+            for (const line of lines) {
+              requestedByProduct.set(
+                line.product.id,
+                (requestedByProduct.get(line.product.id) || 0) + line.baseQuantity
+              );
+            }
+
+            for (const product of products) {
+              const requestedBase = requestedByProduct.get(product.id) || 0;
+              if (Number(product.stock) < requestedBase) {
           await connection.rollback();
           return res.status(400).json({
             status: 'error',
@@ -475,24 +549,21 @@ const posController = {
       );
       const newOrderId = orderResult.insertId;
 
-      // 3. Item Insertion Loop (Evaluates custom item prices mapped out by frontend)
-      for (const product of products) {
-        const cartItem = cart[product.id.toString()] || cart[product.id];
-        
-        let requestedQty = cartItem;
-        let finalPriceAtSale = product.price; // Fallback to base product price table metric
-
-        // Check if the cart structure contains an item object with custom sales modifications
-        if (typeof cartItem === 'object' && cartItem !== null) {
-          requestedQty = cartItem.quantity;
-          if (cartItem.discountedPrice !== undefined) {
-            finalPriceAtSale = cartItem.discountedPrice;
-          }
-        }
-
+            // 3. Item Insertion
+            for (const line of lines) {
         await connection.query(
-          'INSERT INTO order_items (order_id, product_id, quantity, price_at_sale) VALUES (?, ?, ?, ?)',
-          [newOrderId, product.id, requestedQty, finalPriceAtSale]
+                `INSERT INTO order_items
+                    (order_id, product_id, quantity, price_at_sale, unit_name, unit_sold, base_quantity)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+                [
+                  newOrderId,
+                  line.product.id,
+                  line.quantity,
+                  line.priceAtSale,
+                  line.unitName,
+                  line.unitName ? line.unitName.substring(0, 10) : 'sub',
+                  line.baseQuantity
+                ]
         );
       }
 
@@ -558,7 +629,7 @@ const posController = {
       }
 
       const [items] = await connection.query(
-        `SELECT oi.product_id, oi.quantity, p.name, bi.stock 
+              `SELECT oi.product_id, oi.quantity, oi.base_quantity, oi.unit_name, p.name, bi.stock 
          FROM order_items oi
          JOIN products p ON oi.product_id = p.id
          JOIN branch_inventory bi ON p.id = bi.product_id
@@ -566,8 +637,16 @@ const posController = {
         [id, branchId]
       );
 
+            // Stock is stored in base units, so a pack line must deduct quantity × factor.
+            const toBaseQuantity = (item) => {
+              const base = item.base_quantity === null || item.base_quantity === undefined
+                ? null
+                : Number(item.base_quantity);
+              return Number.isFinite(base) && base > 0 ? base : Number(item.quantity) || 0;
+            };
+
       for (const item of items) {
-        if (item.stock < item.quantity) {
+              if (Number(item.stock) < toBaseQuantity(item)) {
           await connection.rollback();
           return res.status(400).json({
             status: 'error',
@@ -579,7 +658,7 @@ const posController = {
       for (const item of items) {
         await connection.query(
           'UPDATE branch_inventory SET stock = stock - ? WHERE product_id = ? AND branch_id = ?',
-          [item.quantity, item.product_id, branchId]
+                [toBaseQuantity(item), item.product_id, branchId]
         );
       }
 
@@ -637,7 +716,7 @@ const posController = {
       const orderIds = orders.map(o => o.id);
 
       const [items] = await pool.query(
-        `SELECT oi.order_id, oi.product_id, p.name, oi.quantity, oi.price_at_sale 
+              `SELECT oi.order_id, oi.product_id, p.name, oi.quantity, oi.price_at_sale, oi.unit_name
          FROM order_items oi
          JOIN products p ON oi.product_id = p.id
          WHERE oi.order_id IN (?)`,
@@ -650,7 +729,8 @@ const posController = {
           product_id: item.product_id,
           name: item.name,
           quantity: item.quantity,
-          price: item.price_at_sale
+                price: item.price_at_sale,
+                unit_name: item.unit_name || null
         }))
       }));
 
@@ -699,7 +779,8 @@ const posController = {
       }
 
       const [itemRows] = await pool.query(
-        `SELECT oi.id, oi.product_id, p.name, oi.quantity, oi.price_at_sale 
+              `SELECT oi.id, oi.product_id, p.name, oi.quantity, oi.price_at_sale,
+                      oi.unit_name, oi.unit_sold, oi.base_quantity
          FROM order_items oi
          JOIN products p ON oi.product_id = p.id
          WHERE oi.order_id = ?`,
@@ -742,13 +823,20 @@ const posController = {
       }
 
       const order = orderRows[0];
-      const [items] = await connection.query('SELECT product_id, quantity FROM order_items WHERE order_id = ?', [id]);
+      const [items] = await connection.query(
+              'SELECT product_id, quantity, base_quantity FROM order_items WHERE order_id = ?',
+              [id]
+            );
       
       if (order.status === 'completed' || order.status === 'partially_paid') {
         for (const item of items) {
+                // Refund the base quantity so converted units return the right amount of stock.
+                const restoreQty = Number(item.base_quantity) > 0
+                  ? Number(item.base_quantity)
+                  : Number(item.quantity) || 0;
           await connection.query(
             'UPDATE branch_inventory SET stock = stock + ? WHERE product_id = ? AND branch_id = ?', 
-            [item.quantity, item.product_id, branchId]
+                  [restoreQty, item.product_id, branchId]
           );
         }
       }

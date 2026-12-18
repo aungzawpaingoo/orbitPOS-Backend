@@ -5,6 +5,7 @@ const verifyToken = require('../middleware/authMiddleware');
 const upload = require('../middleware/uploadMiddleware');
 
 router.get('/dashboard', verifyToken, inventoryController.getInventoryDashboard);
+router.get('/products/:id', verifyToken, inventoryController.getProductDetail);
 router.post('/products', verifyToken, upload.single('image'), inventoryController.addProduct);
 
 router.put('/products/:id', verifyToken, upload.single('image'), inventoryController.updateProduct);

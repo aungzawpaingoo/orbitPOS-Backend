@@ -5,7 +5,14 @@
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "start": "node server.js",
-    "dev": "nodemon server.js"
+      "dev": "nodemon server.js",
+      "db:status": "node db/migrate.js status",
+      "db:plan": "node db/migrate.js plan",
+      "db:migrate": "node db/migrate.js up",
+      "db:baseline": "node db/migrate.js baseline",
+      "db:dump": "node db/dump.js",
+      "db:dump:prod": "node db/dump.js --label prod",
+      "db:diff": "node db/diff.js"
   },
   "keywords": [],
   "author": "",
